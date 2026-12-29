@@ -58,7 +58,7 @@ jobs:
           - { platform: linux, runner: ubuntu-latest, target: x86_64 }
           - { platform: linux, runner: ubuntu-latest, target: aarch64 }
           - { platform: macos, runner: macos-26, target: aarch64 }
-          # No Windows wheel: cfitsio can't be built from source under MSVC.
+          # No Windows wheel: Windows is untested.
           # Windows users can build from the sdist or use conda/WSL.
     steps:
       - uses: actions/checkout@v6
@@ -76,15 +76,12 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: cargo set-version "${RELEASE_TAG#v}"
 
-      # cfitsio is compiled from source via the crate's `fitsio-src` feature,
-      # so the only build requirement is a C compiler, which every runner (and
-      # the manylinux container) already provides.
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
           # `auto` selects an appropriate manylinux image; maturin-action's
-          # cross images carry the aarch64 C toolchain needed to build cfitsio.
+          # cross images carry the aarch64 linker.
           manylinux: auto
           # `abi3` builds one stable-ABI wheel per platform (Python >=3.10) and
           # lets maturin build without a (target) interpreter, needed for aarch64.

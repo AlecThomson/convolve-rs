@@ -38,6 +38,7 @@ pub mod common_beam;
 pub mod convolve_uv;
 pub mod cube_io;
 pub mod fits_io;
+mod header;
 pub mod pipeline;
 pub mod smooth;
 

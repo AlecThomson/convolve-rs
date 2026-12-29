@@ -2,27 +2,29 @@
 //!
 //! Handles images with 2 to 4 axes. Only the first plane of a 3D or 4D image
 //! is used, as in racs_tools.
+use std::fs::File;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
-use atfits_rs::{
-    HeaderGeom, PixelType, create_cube_open, pixel_scale_deg, pixel_scale_matrix, update_key_f64,
-};
-use fitsio::FitsFile;
-use fitsio::hdu::FitsHdu;
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::gzip;
+use fitsio_pure::header::Header;
+use fitsio_pure::image::{Blank, Region};
+use fitsio_pure::stream::FitsReader;
+use fitsio_pure::value::Value;
 use ndarray::Array2;
 use thiserror::Error;
 
 use crate::beam::{Beam, BeamError};
 use crate::convolve_uv::PixelScale;
-use crate::cube_io::CubeElem;
+use crate::cube_io::{CubeElem, PixelType};
+use crate::header::{create_image, header_from, image_geometry, key, pixel_scale_matrix};
 use crate::smooth::BrightnessUnit;
-
-pub use atfits_rs::output_path;
 
 #[derive(Debug, Error)]
 pub enum FitsError {
     #[error("FITS I/O error: {0}")]
-    Fitsio(#[from] fitsio::errors::Error),
+    Fitsio(#[from] fitsio_pure::compat::errors::Error),
     #[error("missing keyword: {0}")]
     MissingKeyword(String),
     #[error("unsupported NAXIS={0} (expected 2 to 4)")]
@@ -35,17 +37,32 @@ pub enum FitsError {
     Io(#[from] std::io::Error),
 }
 
-impl From<atfits_rs::AtfitsError> for FitsError {
-    fn from(e: atfits_rs::AtfitsError) -> Self {
-        use atfits_rs::AtfitsError as A;
-        match e {
-            A::Fits(e) => FitsError::Fitsio(e),
-            A::Io(e) => FitsError::Io(e),
-            A::MissingKeyword(s) | A::TargetAxisMissing(s) => FitsError::MissingKeyword(s),
-            A::UnsupportedNaxis(n) => FitsError::UnsupportedNaxis(n),
-            A::Other(s) => FitsError::Io(std::io::Error::other(s)),
-        }
+impl From<fitsio_pure::Error> for FitsError {
+    fn from(e: fitsio_pure::Error) -> Self {
+        FitsError::Fitsio(e.into())
     }
+}
+
+/// Build an output path from `input`.
+///
+/// `img.fits` with suffix `smooth` gives `img.smooth.fits`; `prefix` is
+/// prepended to the file name and `outdir` replaces the directory.
+pub fn output_path(
+    input: &Path,
+    suffix: Option<&str>,
+    prefix: Option<&str>,
+    outdir: Option<&Path>,
+) -> PathBuf {
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{}{stem}", prefix.unwrap_or_default());
+    if let Some(s) = suffix {
+        name = format!("{name}.{s}");
+    }
+    if let Some(ext) = input.extension() {
+        name = format!("{name}.{}", ext.to_string_lossy());
+    }
+    let dir = outdir.unwrap_or_else(|| input.parent().unwrap_or(Path::new(".")));
+    dir.join(name)
 }
 
 /// Header metadata of a 2D image, or of the first plane of a 3D or 4D one.
@@ -74,44 +91,72 @@ pub struct FitsImageData<T = f32> {
 
 /// Read the shape, pixel scale, beam and unit of a 2D, 3D or 4D image.
 pub fn read_fits_header(path: &Path) -> Result<FitsImageHeader, FitsError> {
-    let mut fptr = FitsFile::open(path)?;
-    let geom = HeaderGeom::from_file(&mut fptr)?;
-    if !(2..=4).contains(&geom.naxis) {
-        return Err(FitsError::UnsupportedNaxis(geom.naxis as i64));
+    let fptr = FitsFile::open(path)?;
+    let (bitpix, dims) = image_geometry(&fptr)?;
+    if !(2..=4).contains(&dims.len()) {
+        return Err(FitsError::UnsupportedNaxis(dims.len() as i64));
     }
-    let nplanes = geom.dims[2..].iter().product();
+    let nplanes = dims[2..].iter().product();
     if nplanes > 1 {
         tracing::warn!(
             "{}: {nplanes} planes beyond the image axes; only the first is smoothed",
             path.display()
         );
     }
-    let hdu = fptr.primary_hdu()?;
-    let (dx_deg, dy_deg) = pixel_scale_deg(&mut fptr)?;
-    let pixel_scale = read_pixel_scale(&mut fptr, dx_deg, dy_deg)?;
-    let beam = read_header_beam(&mut fptr)?.ok_or(FitsError::MissingKeyword("BMAJ".into()))?;
+    let (dx_deg, dy_deg, pixel_scale) = read_pixel_scale(&fptr)?;
+    let beam = read_header_beam(&fptr)?.ok_or(FitsError::MissingKeyword("BMAJ".into()))?;
     Ok(FitsImageHeader {
         path: path.to_path_buf(),
-        nx: geom.dims[0],
-        ny: geom.dims[1],
+        nx: dims[0],
+        ny: dims[1],
         nplanes,
         dx_deg,
         dy_deg,
         pixel_scale,
         beam,
-        unit: read_unit(&mut fptr, &hdu, path),
-        dtype: PixelType::from_bitpix(geom.bitpix),
+        unit: read_unit(&fptr, path),
+        dtype: PixelType::from_bitpix(bitpix),
     })
 }
 
-/// The pixel grid of an open image, or its CDELTs if the matrix is singular.
-pub(crate) fn read_pixel_scale(
-    fptr: &mut FitsFile,
-    dx_deg: f64,
-    dy_deg: f64,
-) -> Result<PixelScale, FitsError> {
+/// The sizes in degrees of a pixel step along x and y of an open image, and
+/// its pixel grid: the full matrix, or just those sizes if it is singular.
+pub(crate) fn read_pixel_scale(fptr: &FitsFile) -> Result<(f64, f64, PixelScale), FitsError> {
     let m = pixel_scale_matrix(fptr)?;
-    Ok(PixelScale::matrix(m).unwrap_or(PixelScale::cdelt(dx_deg, dy_deg)))
+    let (dx_deg, dy_deg) = (m[0][0].hypot(m[1][0]), m[0][1].hypot(m[1][1]));
+    let scale = PixelScale::matrix(m).unwrap_or(PixelScale::cdelt(dx_deg, dy_deg));
+    Ok((dx_deg, dy_deg, scale))
+}
+
+/// The bytes of a FITS file, on disk or in memory.
+pub(crate) trait Input: Read + Seek {}
+
+impl<T: Read + Seek> Input for T {}
+
+/// Open the FITS file at `path`, decompressing it into memory if it is gzipped.
+pub(crate) fn open_input(path: &Path) -> Result<Box<dyn Input>, FitsError> {
+    let mut file = File::open(path)?;
+    let mut magic = [0; 2];
+    file.read_exact(&mut magic)?;
+    file.rewind()?;
+    if !gzip::is_gzip(&magic) {
+        return Ok(Box::new(file));
+    }
+    let mut packed = Vec::new();
+    file.read_to_end(&mut packed)?;
+    Ok(Box::new(Cursor::new(gzip::decompress(&packed)?)))
+}
+
+/// Read plane `index` of the primary image, scaled by BSCALE and BZERO. BLANK
+/// is not applied: those pixels are scaled like any other.
+pub(crate) fn read_plane<T: CubeElem>(
+    input: &mut dyn Input,
+    index: usize,
+) -> Result<Vec<T>, FitsError> {
+    input.rewind()?;
+    let mut reader = FitsReader::seekable(input)?;
+    reader.next_hdu()?;
+    Ok(reader.read_physical(&Region::Plane(index), Blank::Keep)?)
 }
 
 /// Read a 2D image, or the first plane of a 3D or 4D one, in precision `T`.
@@ -123,8 +168,7 @@ pub fn read_fits<T: CubeElem>(path: &Path) -> Result<FitsImageData<T>, FitsError
 
 /// Read the first plane of the image `header` describes.
 pub fn read_fits_plane<T: CubeElem>(header: &FitsImageHeader) -> Result<Array2<T>, FitsError> {
-    let mut fptr = FitsFile::open(&header.path)?;
-    let data = T::read_section(&mut fptr, 0, header.nx * header.ny)?;
+    let data = read_plane(&mut *open_input(&header.path)?, 0)?;
     Ok(Array2::from_shape_vec((header.ny, header.nx), data)?)
 }
 
@@ -137,52 +181,56 @@ pub fn write_fits<T: CubeElem>(
     new_beam: &Beam,
 ) -> Result<(), FitsError> {
     let (ny, nx) = image.dim();
-    let mut dims = vec![1; HeaderGeom::read(template_path)?.naxis];
+    let mut dims = vec![1; image_geometry(&FitsFile::open(template_path)?)?.1.len()];
     dims[0] = nx;
     dims[1] = ny;
-    let mut fptr = create_output(template_path, out_path, Some(&dims))?;
-    update_key_f64(&mut fptr, "BMAJ", new_beam.major_deg())?;
-    update_key_f64(&mut fptr, "BMIN", new_beam.minor_deg())?;
-    update_key_f64(&mut fptr, "BPA", new_beam.pa_deg())?;
+    let mut header = header_from(template_path, Some(&dims))?;
+    set_header_beam(&mut header, new_beam)?;
+    let mut fptr = create_image(&header, template_path, out_path)?;
 
     let flat = image.as_standard_layout();
     let slice = flat
         .as_slice()
         .ok_or_else(|| FitsError::Io(std::io::Error::other("image is not contiguous")))?;
-    T::write_section(&mut fptr, 0, nx * ny, slice)?;
+    let hdu = fptr.primary_hdu()?;
+    hdu.write_section(&mut fptr, 0, nx * ny, slice)?;
+    drop(fptr);
+    gzip_if_named(out_path)
+}
+
+/// Gzip the finished image at `path` if its name ends in `.gz`.
+pub(crate) fn gzip_if_named(path: &Path) -> Result<(), FitsError> {
+    if path.extension().is_some_and(|e| e == "gz") {
+        std::fs::write(path, gzip::compress(&std::fs::read(path)?, 1))?;
+    }
     Ok(())
 }
 
-/// Create `output` with `template`'s header and shape `dims` (default: the
-/// template's), open for writing. Integer templates give a float image, since
-/// smoothed values are fractional and blanked pixels are NaN.
-pub(crate) fn create_output(
-    template: &Path,
-    output: &Path,
-    dims: Option<&[usize]>,
-) -> Result<FitsFile, atfits_rs::AtfitsError> {
-    let geom = HeaderGeom::read(template)?;
-    let bitpix = if geom.bitpix > 0 { -32 } else { geom.bitpix };
-    create_cube_open(template, output, bitpix, dims.unwrap_or(&geom.dims))
+/// Set BMAJ/BMIN/BPA, replacing the cards copied from the template.
+pub(crate) fn set_header_beam(header: &mut Header, beam: &Beam) -> Result<(), FitsError> {
+    header.set("BMAJ", Value::Float(beam.major_deg()))?;
+    header.set("BMIN", Value::Float(beam.minor_deg()))?;
+    header.set("BPA", Value::Float(beam.pa_deg()))?;
+    Ok(())
 }
 
 /// BMAJ/BMIN/BPA from the primary header, or `None` without BMAJ. BMIN
 /// defaults to BMAJ and BPA to 0.
-pub(crate) fn read_header_beam(fptr: &mut FitsFile) -> Result<Option<Beam>, FitsError> {
-    let Some(bmaj) = atfits_rs::key_f64(fptr, "BMAJ")? else {
+pub(crate) fn read_header_beam(fptr: &FitsFile) -> Result<Option<Beam>, FitsError> {
+    let Some(bmaj) = key(fptr, "BMAJ")? else {
         return Ok(None);
     };
-    let bmin = atfits_rs::key_f64(fptr, "BMIN")?.unwrap_or(bmaj);
-    let bpa = atfits_rs::key_f64(fptr, "BPA")?.unwrap_or(0.0);
+    let bmin = key(fptr, "BMIN")?.unwrap_or(bmaj);
+    let bpa = key(fptr, "BPA")?.unwrap_or(0.0);
     Ok(Some(Beam::new(bmaj, bmin, bpa)?))
 }
 
 /// The brightness unit from BUNIT, warning and assuming Jy/beam if it is
 /// missing or not recognised.
-pub(crate) fn read_unit(fptr: &mut FitsFile, hdu: &FitsHdu, path: &Path) -> BrightnessUnit {
-    match hdu.read_key::<String>(fptr, "BUNIT") {
-        Ok(s) => BrightnessUnit::from_bunit(&s),
-        Err(_) => {
+pub(crate) fn read_unit(fptr: &FitsFile, path: &Path) -> BrightnessUnit {
+    match key::<String>(fptr, "BUNIT") {
+        Ok(Some(s)) => BrightnessUnit::from_bunit(&s),
+        _ => {
             tracing::warn!(
                 "No BUNIT keyword in {}; assuming Jy/beam (flux scaling applied).",
                 path.display()

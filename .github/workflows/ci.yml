@@ -145,8 +145,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       # Builds the maturin extension module and installs the `test` extra
-      # (pytest, radio-beam, astropy). cfitsio is compiled from source via the
-      # crate's `fitsio-src` feature, so no system library is needed.
+      # (pytest, radio-beam, astropy).
       - name: Build extension and install test dependencies
         run: uv sync --extra test
 

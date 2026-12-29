@@ -11,6 +11,7 @@ use convolve_rs::{Beam, BrightnessUnit, common_beam, fftfreq, gaussft, smooth};
 use fitsio::FitsFile;
 use fitsio::images::{ImageDescription, ImageType};
 use fitsio::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::compat as fitsio;
 use ndarray::Array2;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -785,16 +786,14 @@ fn write_test_cube_casambm(
 /// a BEAMS table (e.g. plain MIRIAD output).
 fn read_cube_flat(path: &Path, nchan: usize, ny: usize, nx: usize) -> Vec<f32> {
     let path_str = path.to_string_lossy().into_owned();
-    let mut fptr = FitsFile::open(&path_str).expect("open fits");
+    let fptr = FitsFile::open(&path_str).expect("open fits");
     let hdu = fptr.primary_hdu().expect("primary hdu");
     let plane = ny * nx;
     let mut out = Vec::with_capacity(nchan * plane);
     for c in 0..nchan {
         let start = c * plane;
         let end = start + plane;
-        let pixels: Vec<f32> = hdu
-            .read_section(&mut fptr, start, end)
-            .expect("read_section");
+        let pixels: Vec<f32> = hdu.read_section(&fptr, start, end).expect("read_section");
         out.extend_from_slice(&pixels);
     }
     out

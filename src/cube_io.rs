@@ -7,30 +7,50 @@
 //!   3. BMAJ/BMIN/BPA in the primary header, used for every channel.
 use std::path::{Path, PathBuf};
 
-use atfits_rs::{key_bool, pixel_scale_deg, update_key_f64, update_key_logical};
-use fitsio::{
-    FitsFile,
-    tables::{ColumnDataType, ColumnDescription},
-};
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compat::images::WriteImage;
+use fitsio_pure::compat::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::image::Physical;
+use fitsio_pure::value::Value;
 use ndarray::Array2;
 use thiserror::Error;
 
 use crate::beam::{Beam, BeamError};
 use crate::convolve_uv::{FftFloat, PixelScale};
-use crate::fits_io::{FitsError, create_output, read_header_beam, read_pixel_scale, read_unit};
+use crate::fits_io::{
+    FitsError, Input, gzip_if_named, open_input, read_header_beam, read_pixel_scale, read_plane,
+    read_unit, set_header_beam,
+};
+use crate::header::{create_image, header_from, image_geometry, key, key_bool};
 use crate::smooth::BrightnessUnit;
 
-pub use atfits_rs::PixelType;
+/// Precision an image or cube is processed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelType {
+    F32,
+    F64,
+}
+
+impl PixelType {
+    /// `-64` maps to f64; `-32` and every integer BITPIX map to f32.
+    pub fn from_bitpix(bitpix: i64) -> Self {
+        if bitpix == -64 {
+            PixelType::F64
+        } else {
+            PixelType::F32
+        }
+    }
+}
 
 /// Pixel types a plane is read, convolved and written in: `f32` or `f64`.
-pub trait CubeElem: atfits_rs::CubeElem + FftFloat {}
+pub trait CubeElem: FftFloat + Physical + WriteImage {}
 
-impl<T: atfits_rs::CubeElem + FftFloat> CubeElem for T {}
+impl<T: FftFloat + Physical + WriteImage> CubeElem for T {}
 
 #[derive(Debug, Error)]
 pub enum CubeError {
     #[error("FITS I/O error: {0}")]
-    Fits(#[from] fitsio::errors::Error),
+    Fits(#[from] fitsio_pure::compat::errors::Error),
     #[error(transparent)]
     Header(#[from] FitsError),
     #[error("I/O error: {0}")]
@@ -49,12 +69,6 @@ pub enum CubeError {
     BeamlogParse { line: usize, msg: String },
     #[error("no per-channel beam source found (no CASAMBM, no beamlog, no header beam)")]
     NoBeams,
-}
-
-impl From<atfits_rs::AtfitsError> for CubeError {
-    fn from(e: atfits_rs::AtfitsError) -> Self {
-        CubeError::Header(e.into())
-    }
 }
 
 /// Metadata of a FITS spectral cube.
@@ -114,21 +128,15 @@ pub fn beamlog_path(fits: &Path) -> PathBuf {
 
 /// Read the shape, pixel scale and per-channel beams of a cube.
 pub fn read_cube_meta(path: &Path) -> Result<CubeMeta, CubeError> {
-    let mut fptr = FitsFile::open(path)?;
-    let hdu = fptr.primary_hdu()?;
-
-    let naxis: i64 = hdu.read_key(&mut fptr, "NAXIS")?;
+    let fptr = FitsFile::open(path)?;
+    let (bitpix, dims) = image_geometry(&fptr)?;
+    let naxis = dims.len();
     if naxis != 3 && naxis != 4 {
-        return Err(CubeError::UnsupportedNaxis(naxis));
-    }
-    let mut dims = Vec::with_capacity(naxis as usize);
-    for i in 1..=naxis {
-        dims.push(hdu.read_key::<i64>(&mut fptr, &format!("NAXIS{i}"))? as usize);
+        return Err(CubeError::UnsupportedNaxis(naxis as i64));
     }
 
     // CASA writes RA, DEC, STOKES, FREQ; ASKAP writes RA, DEC, FREQ, STOKES.
-    let ctype3 = hdu
-        .read_key::<String>(&mut fptr, "CTYPE3")
+    let ctype3 = key::<String>(&fptr, "CTYPE3")?
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_default();
     let (nstokes, nfreq, freq_axis) = match dims[..] {
@@ -137,20 +145,18 @@ pub fn read_cube_meta(path: &Path) -> Result<CubeMeta, CubeError> {
         _ => (1, dims[2], 3),
     };
 
-    let (dx_deg, dy_deg) = pixel_scale_deg(&mut fptr)?;
-    let pixel_scale = read_pixel_scale(&mut fptr, dx_deg, dy_deg)?;
-    let crpix_freq = atfits_rs::key_f64(&mut fptr, &format!("CRPIX{freq_axis}"))?
+    let (dx_deg, dy_deg, pixel_scale) = read_pixel_scale(&fptr)?;
+    let crpix_freq = key::<f64>(&fptr, &format!("CRPIX{freq_axis}"))?
         .unwrap_or(1.0)
         .floor();
-    let bitpix: i64 = hdu.read_key(&mut fptr, "BITPIX")?;
-    let unit = read_unit(&mut fptr, &hdu, path);
+    let unit = read_unit(&fptr, path);
 
     // CASA writes CASAMBM as a logical, but some tools write a string.
-    let casambm = key_bool(&mut fptr, "CASAMBM")?.unwrap_or(false);
+    let casambm = key_bool(&fptr, "CASAMBM")?.unwrap_or(false);
 
     let beamlog = beamlog_path(path);
     let beams = if casambm {
-        read_casambm_beams(&mut fptr, nfreq, path)?
+        read_casambm_beams(&fptr, nfreq, path)?
     } else if beamlog.exists() {
         let parsed = read_beamlog(&beamlog)?;
         if parsed.len() != nfreq {
@@ -161,7 +167,7 @@ pub fn read_cube_meta(path: &Path) -> Result<CubeMeta, CubeError> {
         }
         parsed.into_iter().map(Some).collect()
     } else {
-        let beam = read_header_beam(&mut fptr)?.ok_or(CubeError::NoBeams)?;
+        let beam = read_header_beam(&fptr)?.ok_or(CubeError::NoBeams)?;
         vec![Some(beam); nfreq]
     };
 
@@ -185,7 +191,7 @@ pub fn read_cube_meta(path: &Path) -> Result<CubeMeta, CubeError> {
 /// Per-channel beams from the CASA BEAMS table (BMAJ, BMIN in arcsec; BPA in
 /// degrees).
 fn read_casambm_beams(
-    fptr: &mut FitsFile,
+    fptr: &FitsFile,
     nfreq: usize,
     path: &Path,
 ) -> Result<Vec<Option<Beam>>, CubeError> {
@@ -235,16 +241,15 @@ fn beam_from_row(maj: f64, min: f64, pa: f64, chan: usize, path: &Path) -> Optio
     Beam::from_arcsec(maj, min, pa).ok()
 }
 
-/// An open input cube for reading channels. cfitsio handles are not `Send`,
-/// so each thread opens its own.
+/// An open input cube for reading channels. Each thread opens its own.
 pub struct CubeReader {
-    fptr: FitsFile,
+    input: Box<dyn Input>,
 }
 
 impl CubeReader {
     pub fn open(path: &Path) -> Result<Self, CubeError> {
         Ok(Self {
-            fptr: FitsFile::open(path)?,
+            input: open_input(path)?,
         })
     }
 
@@ -254,8 +259,7 @@ impl CubeReader {
         chan: usize,
         meta: &CubeMeta,
     ) -> Result<Array2<T>, CubeError> {
-        let (start, end) = meta.channel_range(chan);
-        let data = T::read_section(&mut self.fptr, start, end)?;
+        let data = read_plane(&mut *self.input, chan)?;
         Ok(Array2::from_shape_vec((meta.ny, meta.nx), data)?)
     }
 }
@@ -270,12 +274,11 @@ pub enum CubeMode {
     Total,
 }
 
-/// An output cube held open while channels are written, so cfitsio writes the
-/// data unit once, on [`CubeWriter::finish`]. Use from a single thread.
+/// An output cube held open while channels are written, each going straight to
+/// disk. Use from a single thread.
 pub struct CubeWriter {
     fptr: FitsFile,
-    /// Natural mode's BEAMS table. Creating it makes cfitsio flush the primary
-    /// data unit, so it is written after the channels.
+    /// Natural mode's BEAMS table, added after the channels.
     pending_beams: Option<Vec<Option<Beam>>>,
 }
 
@@ -290,15 +293,16 @@ impl CubeWriter {
         meta: &CubeMeta,
         ref_chan: RefChan,
     ) -> Result<Self, CubeError> {
-        let mut fptr = create_output(input_path, output_path, None)?;
-        write_primary_beam_keys(
-            &mut fptr,
-            ref_beam_for(target_beams, meta, ref_chan),
-            mode == CubeMode::Natural,
-        )?;
+        let natural = mode == CubeMode::Natural;
+        let mut header = header_from(input_path, None)?;
+        set_header_beam(&mut header, &ref_beam_for(target_beams, meta, ref_chan))?;
+        // CASAMBM must be a logical: casacore reads it with `asBool`
+        header
+            .set("CASAMBM", Value::Logical(natural))
+            .map_err(FitsError::from)?;
         Ok(Self {
-            fptr,
-            pending_beams: (mode == CubeMode::Natural).then(|| target_beams.to_vec()),
+            fptr: create_image(&header, input_path, output_path)?,
+            pending_beams: natural.then(|| target_beams.to_vec()),
         })
     }
 
@@ -313,7 +317,8 @@ impl CubeWriter {
         let slice = flat
             .as_slice()
             .ok_or_else(|| std::io::Error::other("plane is not contiguous"))?;
-        T::write_section(&mut self.fptr, start, end, slice)?;
+        let hdu = self.fptr.primary_hdu()?;
+        hdu.write_section(&mut self.fptr, start, end, slice)?;
         Ok(())
     }
 
@@ -323,7 +328,9 @@ impl CubeWriter {
         if let Some(beams) = self.pending_beams.take() {
             write_beams_table(&mut self.fptr, &beams)?;
         }
-        Ok(())
+        let path = self.fptr.filename().to_path_buf();
+        drop(self.fptr);
+        Ok(gzip_if_named(&path)?)
     }
 }
 
@@ -340,21 +347,6 @@ fn ref_beam_for(target_beams: &[Option<Beam>], meta: &CubeMeta, ref_chan: RefCha
     target_beams[ref_idx]
         .or_else(|| target_beams.iter().find_map(|b| *b))
         .unwrap_or(Beam::zero())
-}
-
-/// Set BMAJ/BMIN/BPA and CASAMBM in the primary header, replacing the copied
-/// cards. CASAMBM must be a logical: casacore reads it with `asBool`.
-fn write_primary_beam_keys(
-    fptr: &mut FitsFile,
-    ref_beam: Beam,
-    natural: bool,
-) -> Result<(), CubeError> {
-    fptr.primary_hdu()?;
-    update_key_f64(fptr, "BMAJ", ref_beam.major_deg())?;
-    update_key_f64(fptr, "BMIN", ref_beam.minor_deg())?;
-    update_key_f64(fptr, "BPA", ref_beam.pa_deg())?;
-    update_key_logical(fptr, "CASAMBM", natural)?;
-    Ok(())
 }
 
 /// Append a CASA BEAMS table. Masked channels get `f32::MIN_POSITIVE`, which
