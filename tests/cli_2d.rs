@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use convolve_rs::{Beam, BrightnessUnit, read_fits, read_fits_header, smooth};
 use fitsio::FitsFile;
 use fitsio::images::{ImageDescription, ImageType};
+use fitsio_pure::compat as fitsio;
 use ndarray::Array2;
 
 const N: usize = 32;
@@ -166,8 +167,8 @@ fn f64_image_keeps_precision() {
         .mapv(f64::abs)
         .fold(0.0, |a: f64, &b| a.max(b));
     assert!(diff < 1e-10, "max diff {diff}");
-    let mut f = FitsFile::open(&out).unwrap();
-    let bitpix: i64 = f.primary_hdu().unwrap().read_key(&mut f, "BITPIX").unwrap();
+    let f = FitsFile::open(&out).unwrap();
+    let bitpix: i64 = f.primary_hdu().unwrap().read_key(&f, "BITPIX").unwrap();
     assert_eq!(bitpix, -64);
 }
 
@@ -244,8 +245,8 @@ fn integer_image_writes_floats() {
     let (ok, log) = run(&[s(&a), "--bmaj", "20", "--bmin", "20", "--bpa", "0"]);
     assert!(ok, "{log}");
     let out = dir.join("a.sm.fits");
-    let mut f = FitsFile::open(&out).unwrap();
-    let bitpix: i64 = f.primary_hdu().unwrap().read_key(&mut f, "BITPIX").unwrap();
+    let f = FitsFile::open(&out).unwrap();
+    let bitpix: i64 = f.primary_hdu().unwrap().read_key(&f, "BITPIX").unwrap();
     assert_eq!(bitpix, -32);
     let image = read_fits::<f32>(&out).unwrap().image;
     assert!(

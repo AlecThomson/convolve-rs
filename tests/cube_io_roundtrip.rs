@@ -4,6 +4,7 @@ use convolve_rs::beam::Beam;
 use convolve_rs::cube_io::{self, CubeElem, CubeMode, CubeReader, CubeWriter, RefChan};
 use fitsio::FitsFile;
 use fitsio::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::compat as fitsio;
 use ndarray::Array2;
 
 const NX: usize = 64;
@@ -26,6 +27,17 @@ fn assert_finite_but_corners<T: num_traits::Float>(plane: &[T], what: &str) {
             "{what}: NaN at ({i}, {j})"
         );
     }
+}
+
+/// Remove a keyword from the primary header by blanking its card.
+fn blank_card(path: &std::path::Path, name: &str) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut cards = bytes.chunks_mut(80);
+    cards
+        .find(|c| c.starts_with(name.as_bytes()))
+        .unwrap()
+        .fill(b' ');
+    std::fs::write(path, bytes).unwrap();
 }
 
 fn make_cube(path: &std::path::Path) {
@@ -131,9 +143,9 @@ fn total_mode_write_channel_roundtrip() {
 
     // The output primary HDU must carry the copied 3D image structure.
     {
-        let mut f = FitsFile::edit(out.to_string_lossy().to_string()).unwrap();
+        let f = FitsFile::edit(out.to_string_lossy().to_string()).unwrap();
         let hdu = f.primary_hdu().unwrap();
-        let naxis: i64 = hdu.read_key(&mut f, "NAXIS").unwrap();
+        let naxis: i64 = hdu.read_key(&f, "NAXIS").unwrap();
         assert_eq!(naxis, 3, "output primary HDU lost its NAXIS=3 structure");
     }
 
@@ -142,6 +154,32 @@ fn total_mode_write_channel_roundtrip() {
         let plane = read_channel::<f32>(&out, c, &out_meta);
         assert!(plane.iter().all(|&v| (v - (c as f32 + 0.5)).abs() < 1e-6));
     }
+}
+
+/// Outputs named `.gz`, as those of `.gz` inputs are, are gzipped.
+#[test]
+fn gz_outputs_are_gzipped() {
+    let dir = workdir("gz");
+    let path = dir.join("in.fits");
+    make_cube(&path);
+    let meta = cube_io::read_cube_meta(&path).unwrap();
+    let beam = Beam::from_arcsec(25.0, 20.0, 0.0).unwrap();
+    let plane = Array2::from_elem((NY, NX), 1.5f32);
+
+    let cube = dir.join("cube.fits.gz");
+    let planes = vec![plane.clone(); NFREQ];
+    let target = [Some(beam); NFREQ];
+    write_cube(&path, &cube, &target, CubeMode::Natural, &meta, &planes).unwrap();
+    assert!(std::fs::read(&cube).unwrap().starts_with(&[0x1f, 0x8b]));
+    let cube_meta = cube_io::read_cube_meta(&cube).unwrap();
+    assert!(cube_meta.beams.iter().all(Option::is_some));
+    assert_eq!(read_channel::<f32>(&cube, 2, &cube_meta), plane);
+
+    let image = dir.join("image.fits.gz");
+    convolve_rs::fits_io::write_fits(&plane, &image, &path, &beam).unwrap();
+    assert!(std::fs::read(&image).unwrap().starts_with(&[0x1f, 0x8b]));
+    let read = convolve_rs::fits_io::read_fits::<f32>(&image).unwrap();
+    assert_eq!(read.image, plane);
 }
 
 /// A masked (None) target beam must round-trip through the BEAMS table as None,
@@ -233,10 +271,10 @@ fn casambm_is_logical_not_string() {
     let total = dir.join("total.fits");
     write_cube::<f32>(&path, &total, &target, CubeMode::Total, &meta, &[]).unwrap();
     {
-        let mut f = FitsFile::edit(total.to_string_lossy().to_string()).unwrap();
+        let f = FitsFile::edit(total.to_string_lossy().to_string()).unwrap();
         let hdu = f.primary_hdu().unwrap();
         let v: bool = hdu
-            .read_key(&mut f, "CASAMBM")
+            .read_key(&f, "CASAMBM")
             .expect("CASAMBM must be readable as a logical");
         assert!(!v, "total mode CASAMBM should be F");
     }
@@ -245,17 +283,17 @@ fn casambm_is_logical_not_string() {
     let nat = dir.join("natural.fits");
     write_cube::<f32>(&path, &nat, &target, CubeMode::Natural, &meta, &[]).unwrap();
     {
-        let mut f = FitsFile::edit(nat.to_string_lossy().to_string()).unwrap();
+        let f = FitsFile::edit(nat.to_string_lossy().to_string()).unwrap();
         let hdu = f.primary_hdu().unwrap();
         let v: bool = hdu
-            .read_key(&mut f, "CASAMBM")
+            .read_key(&f, "CASAMBM")
             .expect("CASAMBM must be readable as a logical");
         assert!(v, "natural mode CASAMBM should be T");
 
         let beams = f.hdu("BEAMS").unwrap();
-        let u1: String = beams.read_key(&mut f, "TUNIT1").unwrap();
-        let u2: String = beams.read_key(&mut f, "TUNIT2").unwrap();
-        let u3: String = beams.read_key(&mut f, "TUNIT3").unwrap();
+        let u1: String = beams.read_key(&f, "TUNIT1").unwrap();
+        let u2: String = beams.read_key(&f, "TUNIT2").unwrap();
+        let u3: String = beams.read_key(&f, "TUNIT3").unwrap();
         assert_eq!(
             (u1.trim(), u2.trim(), u3.trim()),
             ("arcsec", "arcsec", "deg")
@@ -508,13 +546,13 @@ fn cli_total_mode_smooths_f64_cube() {
 
 /// Read the primary BMAJ/BMIN/BPA (deg) and CASAMBM (logical) keywords.
 fn read_primary_beam_keys(path: &std::path::Path) -> (f64, f64, f64, bool) {
-    let mut f = FitsFile::edit(path.to_string_lossy().to_string()).unwrap();
+    let f = FitsFile::edit(path.to_string_lossy().to_string()).unwrap();
     let hdu = f.primary_hdu().unwrap();
     (
-        hdu.read_key(&mut f, "BMAJ").unwrap(),
-        hdu.read_key(&mut f, "BMIN").unwrap(),
-        hdu.read_key(&mut f, "BPA").unwrap(),
-        hdu.read_key(&mut f, "CASAMBM").unwrap(),
+        hdu.read_key(&f, "BMAJ").unwrap(),
+        hdu.read_key(&f, "BMIN").unwrap(),
+        hdu.read_key(&f, "BPA").unwrap(),
+        hdu.read_key(&f, "CASAMBM").unwrap(),
     )
 }
 
@@ -845,11 +883,11 @@ fn cd_matrix_header() {
     ];
     for (cd, (dx, dy)) in cases {
         make_cube(&path);
+        blank_card(&path, "CDELT1");
+        blank_card(&path, "CDELT2");
         {
             let mut f = FitsFile::edit(&path).unwrap();
             let hdu = f.primary_hdu().unwrap();
-            atfits_rs::delete_key(&mut f, "CDELT1").unwrap();
-            atfits_rs::delete_key(&mut f, "CDELT2").unwrap();
             for (key, v) in ["CD1_1", "CD1_2", "CD2_1", "CD2_2"].into_iter().zip(cd) {
                 hdu.write_key(&mut f, key, v).unwrap();
             }
@@ -858,6 +896,25 @@ fn cd_matrix_header() {
         assert!((meta.dx_deg - dx).abs() < 1e-12, "{}", meta.dx_deg);
         assert!((meta.dy_deg - dy).abs() < 1e-12, "{}", meta.dy_deg);
     }
+}
+
+/// Some writers quote numbers.
+#[test]
+fn numbers_in_strings_are_read() {
+    let dir = workdir("quoted_numbers");
+    let path = dir.join("in.fits");
+    make_cube(&path);
+    let quote = |key: &str, text: &str| {
+        let mut f = FitsFile::edit(&path).unwrap();
+        let hdu = f.primary_hdu().unwrap();
+        hdu.write_key(&mut f, key, text).unwrap();
+    };
+    quote("CDELT1", "-0.002");
+    let meta = cube_io::read_cube_meta(&path).unwrap();
+    assert!((meta.dx_deg - 0.002).abs() < 1e-12, "{}", meta.dx_deg);
+
+    quote("CDELT1", "wide");
+    assert!(cube_io::read_cube_meta(&path).is_err());
 }
 
 /// An explicit target is checked only against channels within the cutoff.
@@ -913,8 +970,8 @@ fn cli_integer_cube_writes_floats() {
     let (ok, log) = run_cli(&["3d", path.to_str().unwrap(), "--mode", "total"]);
     assert!(ok, "{log}");
     let out = dir.join("in.sm.fits");
-    let mut f = FitsFile::open(&out).unwrap();
-    let bitpix: i64 = f.primary_hdu().unwrap().read_key(&mut f, "BITPIX").unwrap();
+    let f = FitsFile::open(&out).unwrap();
+    let bitpix: i64 = f.primary_hdu().unwrap().read_key(&f, "BITPIX").unwrap();
     assert_eq!(bitpix, -32);
     let meta = cube_io::read_cube_meta(&out).unwrap();
     assert!(

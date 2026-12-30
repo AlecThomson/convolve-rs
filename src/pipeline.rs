@@ -555,8 +555,8 @@ impl CubeJob<'_> {
     /// Smooth every channel at pixel precision `T`.
     ///
     /// rayon workers convolve channels and send them to one writer thread,
-    /// which owns the output (cfitsio handles are not `Send`). The bounded
-    /// channel caps memory at the planes in flight.
+    /// which owns the output. The bounded channel caps memory at the planes in
+    /// flight.
     fn run<T: CubeElem>(&self) -> Result<()> {
         let (meta, out) = (self.meta, self.out);
         // Blanked channels are masked in the BEAMS table, not given the target.
