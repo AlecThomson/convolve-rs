@@ -752,21 +752,13 @@ fn spinner(show: bool, msg: impl Into<String>) -> ProgressBar {
 
 #[cfg(test)]
 mod tests {
-    /// A channel of flint's test cubes that the fit only solves at a tenth of
-    /// the default tolerance.
+    /// Beams the fit only solves at a tenth of the default tolerance.
     #[test]
     fn test_common_beam_retries_with_a_smaller_tolerance() {
         let beams: Vec<Beam> = [
-            (14.4205, 12.0973, 75.199),
-            (14.4108, 12.1006, 75.011),
-            (14.4212, 12.1285, 74.9),
-            (13.741, 12.035, 72.886),
-            (14.3404, 12.1605, 75.903),
-            (14.4298, 12.1451, 74.711),
-            (14.408, 12.0558, 75.231),
-            (14.4111, 11.9223, 75.674),
-            (14.1325, 12.0036, 73.702),
-            (14.0073, 11.9958, 74.489),
+            (14.47, 11.97, 75.0),
+            (14.53, 12.15, 75.6),
+            (14.59, 12.14, 74.2),
         ]
         .iter()
         .map(|&(a, b, pa)| Beam::from_arcsec(a, b, pa).unwrap())

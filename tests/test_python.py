@@ -185,6 +185,20 @@ class TestCommonBeam:
             theirs.minor.to(u.arcsec).value, rel=1e-3
         )
 
+    def test_loosely_fixed_position_angle_matches_radio_beam(self):
+        # Two of these beams fix the smallest enclosing one, and its area hardly
+        # changes as it turns, so small differences in the fit move it a lot.
+        params = [(23.1, 9.22, 15.67), (20.21, 9.34, 142.47), (17.94, 8.38, 159.25)]
+        ours = common_beam([Beam.from_arcsec(*p) for p in params])
+        theirs = rb.Beams(
+            major=[p[0] for p in params] * u.arcsec,
+            minor=[p[1] for p in params] * u.arcsec,
+            pa=[p[2] for p in params] * u.deg,
+        ).common_beam(tolerance=1e-4, nsamps=200, epsilon=5e-4)
+        assert ours.major_arcsec == pytest.approx(theirs.major.to(u.arcsec).value)
+        assert ours.minor_arcsec == pytest.approx(theirs.minor.to(u.arcsec).value)
+        assert ours.pa_deg == pytest.approx(theirs.pa.to(u.deg).value)
+
     def test_identical_beams(self):
         b = Beam.from_arcsec(10.0, 8.0, 30.0)
         result = common_beam([b, b, b])
