@@ -250,7 +250,7 @@ def round_common_beam(beam: Beam, beams: typing.Sequence[Beam]) -> Beam:
         (10.1, 8.1, 30.01)
     """
 
-def smooth(image: typing.Any, old_beam: Beam, new_beam: Beam, dx_deg: typing.Optional[builtins.float] = None, dy_deg: typing.Optional[builtins.float] = None, cutoff_arcsec: typing.Optional[builtins.float] = None, bunit: typing.Optional[builtins.str] = None, pixel_scale_matrix: typing.Optional[typing.Sequence[typing.Sequence[builtins.float]]] = None, nan_fraction: builtins.float = 0.5) -> typing.Any:
+def smooth(image: typing.Any, old_beam: Beam, new_beam: Beam, dx_deg: typing.Optional[builtins.float] = None, dy_deg: typing.Optional[builtins.float] = None, cutoff_arcsec: typing.Optional[builtins.float] = None, bunit: typing.Optional[builtins.str] = None, pixel_scale_matrix: typing.Optional[typing.Sequence[typing.Sequence[builtins.float]]] = None, nan_fraction: builtins.float = 0.5, ncores: typing.Optional[builtins.int] = None) -> typing.Any:
     r"""
     Smooth an image from ``old_beam`` to ``new_beam``.
     
@@ -280,6 +280,9 @@ def smooth(image: typing.Any, old_beam: Beam, new_beam: Beam, dx_deg: typing.Opt
             the kernel's weight fell on missing data: NaN pixels, or the sky
             beyond the image. Pixels kept near missing data are divided by the
             share that fell on data, so their flux scale is right.
+        ncores (int, optional): Threads to use. Default: one per core, shared by
+            every call. Pass 1 when your own threads or processes each smooth
+            an image.
     
     Returns:
         numpy.ndarray: The smoothed image. An all-NaN image is returned as is.
@@ -288,7 +291,7 @@ def smooth(image: typing.Any, old_beam: Beam, new_beam: Beam, dx_deg: typing.Opt
         ValueError: If ``new_beam`` cannot be reached from ``old_beam``,
             ``old_beam`` has zero size, its BMAJ exceeds ``cutoff_arcsec``,
             ``image`` is not a 2D float array, the pixel scale is not given
-            exactly one way, or the matrix is singular.
+            exactly one way, the matrix is singular, or ``ncores`` is 0.
     
     Examples:
         >>> import numpy as np

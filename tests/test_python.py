@@ -1,3 +1,8 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import astropy.units as u
 import numpy as np
 import pytest
@@ -381,6 +386,43 @@ class TestSmoothInputs:
             before = img.copy()
             smooth(img, self.OLD, self.NEW, self.PIX, self.PIX)
             np.testing.assert_array_equal(img, before)
+
+    def test_ncores_gives_the_same_image(self):
+        img = self._image()
+        expected = smooth(img, self.OLD, self.NEW, self.PIX, self.PIX)
+        for ncores in (1, 2):
+            got = smooth(img, self.OLD, self.NEW, self.PIX, self.PIX, ncores=ncores)
+            np.testing.assert_array_equal(got, expected)
+
+    def test_zero_ncores_raises(self):
+        with pytest.raises(ValueError, match="ncores"):
+            smooth(self._image(), self.OLD, self.NEW, self.PIX, self.PIX, ncores=0)
+
+    @pytest.mark.skipif(
+        not Path("/proc/self/task").exists(), reason="counts threads in /proc"
+    )
+    def test_ncores_does_not_start_the_global_pool(self):
+        # The global pool starts once per process, so count in a new one.
+        code = """
+import os
+import numpy as np
+from convolve_rs import Beam, smooth
+
+old, new = Beam.from_arcsec(10, 10, 0), Beam.from_arcsec(20, 20, 0)
+before = len(os.listdir("/proc/self/task"))
+smooth(np.ones((64, 64)), old, new, 2.5 / 3600, 2.5 / 3600, ncores=1)
+print(len(os.listdir("/proc/self/task")) - before)
+"""
+        env = {**os.environ, "RAYON_NUM_THREADS": "8"}
+        out = subprocess.run(
+            [sys.executable, "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        # The one thread may still be exiting
+        assert int(out.stdout) <= 1
 
     def test_concurrent_threads_match_sequential(self):
         # The GIL is released during the convolution, so a thread-pool executor
