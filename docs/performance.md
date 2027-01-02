@@ -38,6 +38,10 @@ bounded queue, so memory is capped at the planes in flight. The 2D CLI runs
 images in parallel when there are at least as many as threads, and one at a
 time otherwise.
 
+From Python, `smooth` shares one pool of threads between calls. If you call it
+from your own threads or worker processes, pass `ncores=1` so each call uses one
+thread. A pool is built for each such call, which takes about a millisecond.
+
 ## Timings
 
 Measured on an Intel Xeon at 2.10 GHz (4 vCPUs, KVM), 16 GB RAM, Linux, ext4

@@ -17,7 +17,7 @@ use crate::convolve_uv::{DEFAULT_NAN_FRACTION, FftFloat, PixelScale};
 use crate::cube_io::{CubeMode, RefChan};
 use crate::pipeline::{
     CubeOptions, SmoothOptions, SmoothedCube, SmoothedImage, cube_beams as rust_cube_beams,
-    round_common_beam as rust_round_common_beam, smooth_cubes as rust_smooth_cubes,
+    in_pool, round_common_beam as rust_round_common_beam, smooth_cubes as rust_smooth_cubes,
     smooth_images as rust_smooth_images,
 };
 use crate::smooth::{BrightnessUnit, smooth_with as rust_smooth};
@@ -266,10 +266,16 @@ fn smooth_typed<'py, T: FftFloat + numpy::Element>(
     scale: PixelScale,
     unit: BrightnessUnit,
     nan_fraction: f64,
+    ncores: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let view = arr.as_array();
     let out = py
-        .detach(|| rust_smooth(view, beams.0, beams.1, scale, unit, nan_fraction, None))
+        .detach(|| {
+            in_pool(ncores, || {
+                let out = rust_smooth(view, beams.0, beams.1, scale, unit, nan_fraction, None)?;
+                Ok(out)
+            })
+        })
         .map_err(value_error)?;
     Ok(out.into_pyarray(py).into_any())
 }
@@ -315,6 +321,9 @@ fn native_byte_order<'py>(image: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAn
 ///         the kernel's weight fell on missing data: NaN pixels, or the sky
 ///         beyond the image. Pixels kept near missing data are divided by the
 ///         share that fell on data, so their flux scale is right.
+///     ncores (int, optional): Threads to use. Default: one per core, shared by
+///         every call. Pass 1 when your own threads or processes each smooth
+///         an image.
 ///
 /// Returns:
 ///     numpy.ndarray: The smoothed image. An all-NaN image is returned as is.
@@ -323,7 +332,7 @@ fn native_byte_order<'py>(image: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAn
 ///     ValueError: If ``new_beam`` cannot be reached from ``old_beam``,
 ///         ``old_beam`` has zero size, its BMAJ exceeds ``cutoff_arcsec``,
 ///         ``image`` is not a 2D float array, the pixel scale is not given
-///         exactly one way, or the matrix is singular.
+///         exactly one way, the matrix is singular, or ``ncores`` is 0.
 ///
 /// Examples:
 ///     >>> import numpy as np
@@ -348,6 +357,7 @@ fn native_byte_order<'py>(image: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAn
     bunit=None,
     pixel_scale_matrix=None,
     nan_fraction=DEFAULT_NAN_FRACTION,
+    ncores=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn smooth<'py>(
@@ -361,6 +371,7 @@ fn smooth<'py>(
     bunit: Option<&str>,
     pixel_scale_matrix: Option<[[f64; 2]; 2]>,
     nan_fraction: f64,
+    ncores: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let scale = match (dx_deg, dy_deg, pixel_scale_matrix) {
         (Some(dx), Some(dy), None) => PixelScale::cdelt(dx, dy),
@@ -385,10 +396,10 @@ fn smooth<'py>(
     let image = &native_byte_order(image)?;
     let beams = (&old_beam.inner, &new_beam.inner);
     if let Ok(arr) = image.extract::<PyReadonlyArray2<f32>>() {
-        return smooth_typed(py, arr, beams, scale, unit, nan_fraction);
+        return smooth_typed(py, arr, beams, scale, unit, nan_fraction, ncores);
     }
     if let Ok(arr) = image.extract::<PyReadonlyArray2<f64>>() {
-        return smooth_typed(py, arr, beams, scale, unit, nan_fraction);
+        return smooth_typed(py, arr, beams, scale, unit, nan_fraction, ncores);
     }
     Err(PyValueError::new_err(
         "image must be a 2-D float32 or float64 numpy array",

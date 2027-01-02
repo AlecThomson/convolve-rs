@@ -706,7 +706,10 @@ fn ceil_to(x: f64, decimals: i32) -> f64 {
 }
 
 /// Run `f` on a pool of `ncores` threads, or on rayon's global pool.
-fn in_pool<R: Send>(ncores: Option<usize>, f: impl FnOnce() -> Result<R> + Send) -> Result<R> {
+pub(crate) fn in_pool<R: Send>(
+    ncores: Option<usize>,
+    f: impl FnOnce() -> Result<R> + Send,
+) -> Result<R> {
     let Some(n) = ncores else {
         return f();
     };
