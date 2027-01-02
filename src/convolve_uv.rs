@@ -736,6 +736,12 @@ pub fn fftfreq(n: usize, d: f64) -> Vec<f64> {
 /// whole cache lines of the row-major spectrum.
 const COL_BLOCK: usize = 16;
 
+/// `exp(even) · cosh(odd)`, without the overflow of `cosh` times the underflow
+/// of `exp` that long kernels at an angle to the pixel grid would give: 0 · ∞.
+fn exp_cosh(even: f64, odd: f64) -> f64 {
+    0.5 * ((even + odd).exp() + (even - odd).exp())
+}
+
 /// UV coordinates of the half spectrum, with `a·u²` precomputed per row.
 ///
 /// On an even axis the Nyquist bin holds +1/2 and -1/2 cycles per pixel at
@@ -993,7 +999,7 @@ fn filter_columns<T: FftFloat>(
                         col.iter_mut().zip(&grid.u).zip(&grid.au2).enumerate()
                     {
                         let g = if nyquist_col || grid.nyquist_row == Some(i) {
-                            gain * (au2 + cv2).exp() * (bv * u).cosh()
+                            gain * exp_cosh(au2 + cv2, bv * u)
                         } else {
                             gain * (au2 + bv * u + cv2).exp()
                         };
@@ -1136,7 +1142,7 @@ mod tests {
                 let nyquist =
                     (prows % 2 == 0 && i == prows / 2) || (pcols % 2 == 0 && j == pcols / 2);
                 if nyquist {
-                    even.exp() * (taper.b * u * v).cosh()
+                    exp_cosh(even, taper.b * u * v)
                 } else {
                     (even + taper.b * u * v).exp()
                 }
@@ -1412,6 +1418,27 @@ mod tests {
     fn test_tiled_missing_matches_whole() {
         tiled_matches_whole::<f64>();
         tiled_matches_whole::<f32>();
+    }
+
+    /// The filter of a long, thin kernel at an angle to the pixels stays finite
+    /// at the Nyquist frequency, where its cross term alone overflows.
+    #[test]
+    fn test_long_tilted_kernel_is_finite() {
+        let old = Beam::from_arcsec(17.8, 6.12, 155.26).unwrap();
+        let new = Beam::from_arcsec(47.5, 14.7, -154.19).unwrap();
+        let dx = 1.5 / 3600.0;
+        let scale = PixelScale::cdelt(dx, dx);
+        let shape = (1100, 1100);
+        // Only even axes have a Nyquist bin
+        let (prows, pcols) = padded_size(shape, &old, &new, scale);
+        assert!(prows % 2 == 0 && pcols % 2 == 0);
+        let (taper, (row_step, col_step)) = taper_for(&old, &new, scale);
+        let odd = taper.b / (4.0 * row_step * col_step);
+        assert!(odd.cosh().is_infinite());
+
+        let image = Array2::from_elem(shape, 1.0);
+        let out = convolve_uv(&image, &old, &new, dx, dx, None).unwrap();
+        assert!((out.image[(550, 550)] - taper.ratio).abs() < 1e-9 * taper.ratio);
     }
 
     /// Kernels under about two pixels wide ring, in any orientation; wider
