@@ -238,14 +238,16 @@ pub fn common_manybeams_mve(
 }
 
 /// Sample `nsamps` points on the edge of each beam's ellipse (scaled by `1 + epsilon`).
+/// The last repeats the first, as in radio_beam's `ellipse_edges`.
 fn collect_ellipse_points(beams: &[Beam], nsamps: usize, epsilon: f64) -> Vec<[f64; 2]> {
     let mut pts = Vec::with_capacity(beams.len() * nsamps);
+    let step = 2.0 * std::f64::consts::PI / (nsamps - 1).max(1) as f64;
     for beam in beams {
         let bpa = beam.pa_deg() * DEG2RAD;
         let major = beam.major_deg() * (1.0 + epsilon);
         let minor = beam.minor_deg() * (1.0 + epsilon);
         for k in 0..nsamps {
-            let phi = 2.0 * std::f64::consts::PI * k as f64 / nsamps as f64;
+            let phi = step * k as f64;
             let x = major * phi.cos();
             let y = minor * phi.sin();
             let xr = x * bpa.cos() - y * bpa.sin();
@@ -341,6 +343,10 @@ fn min_vol_ellipse(
             .map(|(a, b)| (a - b).powi(2))
             .sum::<f64>()
             .sqrt();
+        // radio_beam stops before taking the step that converges
+        if err <= tolerance {
+            break;
+        }
         u = new_u;
         u[j] += step;
 
